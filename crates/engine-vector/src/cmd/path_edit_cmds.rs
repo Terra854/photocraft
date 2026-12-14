@@ -394,6 +394,101 @@ fn set_operation(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Move one component, leaving its joined subpaths together. Subpath order is back to front.
+fn arrange_component(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "path.arrangeComponent";
+    enum Direction {
+        Front,
+        Forward,
+        Backward,
+        Back,
+    }
+    let (direction, label) = match p.get("direction").and_then(Value::as_str) {
+        Some("front") => (Direction::Front, "Bring Path Component to Front"),
+        Some("forward") => (Direction::Forward, "Bring Path Component Forward"),
+        Some("backward") => (Direction::Backward, "Send Path Component Backward"),
+        Some("back") => (Direction::Back, "Send Path Component to Back"),
+        _ => return Err(bad(CMD, "`direction` must be front, forward, backward or back")),
+    };
+    let subpath = p
+        .get("subpaths")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a.first())
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| bad(CMD, "`subpaths` must contain one subpath index"))?;
+    let name = match p.get("name") {
+        None => "work",
+        Some(v) => v.as_str().ok_or_else(|| bad(CMD, "`name` must be a path name, work or layer"))?,
+    };
+    if p.get("saved").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad(CMD, "`saved` must be true or false"));
+    }
+    if p.get("typePath").is_some_and(|v| v.as_bool() != Some(false)) {
+        return Err(bad(CMD, "only saved paths, the Work Path, shape paths and vector masks are supported"));
+    }
+
+    // Unlike path.info, this edit never substitutes the active layer for a missing Work Path.
+    let st = s.active().ok_or_else(|| bad(CMD, "no active document"))?;
+    let path = if crate::vector_cmds::names_layer(p) {
+        if p.get("layer").is_some_and(|v| !v.is_u64()) {
+            return Err(bad(CMD, "`layer` must be a layer id"));
+        }
+        let id = layer_id(s, p)?;
+        let layer = st.doc.layer(id).ok_or_else(|| bad(CMD, "no such layer"))?;
+        let locks = st.doc.effective_locks(id);
+        if locks.all || locks.pixels {
+            return Err(bad(CMD, "layer path is locked"));
+        }
+        match &layer.content {
+            LayerContent::Shape(sh) => Some(&sh.path),
+            _ => layer.vector_mask.as_ref().map(|mask| &mask.path),
+        }
+    } else if crate::vector_cmds::is_work(Some(name)) {
+        st.doc.work_path.as_ref()
+    } else {
+        st.doc.paths.iter().find(|path| path.name == name).map(|path| &path.path)
+    }
+    .ok_or_else(|| bad(CMD, format!("no editable path named \"{name}\"")))?;
+
+    let components = path.components();
+    let index = components.iter().position(|r| r.contains(&subpath)).ok_or_else(|| bad(CMD, format!("no component contains subpath {subpath}")))?;
+    let last = components.len().saturating_sub(1);
+    let dest = match direction {
+        Direction::Front => last,
+        Direction::Forward => (index + 1).min(last),
+        Direction::Backward => index.saturating_sub(1),
+        Direction::Back => 0,
+    };
+    let source = &components[index];
+    let target = &components[dest];
+    let head = if dest > index { target.end - source.len() } else { target.start };
+    if index == dest {
+        // A valid boundary move counts in History, but does not re-render or unlink a live shape.
+        let path = path_json(path);
+        return s.edit(label, |_, _| Ok(json!({"name": name, "path": path, "subpaths": [head]})));
+    }
+    let (span, shift) = if dest > index { (source.start..target.end, source.len()) } else { (target.start..source.end, source.start - target.start) };
+    let mut result = edit_path(s, CMD, p, label, |path| {
+        let subpaths = path.subpaths.get_mut(span.clone()).ok_or("arrangement is out of bounds")?;
+        // A leading Join stands alone by definition. Once moved off the start it must still
+        // start its own component, rather than silently join whichever shape precedes it.
+        if span.start == 0
+            && let Some(first) = subpaths.first_mut()
+            && first.op == PathOp::Join
+        {
+            first.op = PathOp::Combine;
+        }
+        subpaths.rotate_left(shift);
+        Ok(())
+    })?;
+    if let Some(out) = result.as_object_mut() {
+        out.insert("subpaths".into(), json!([head]));
+    }
+    Ok(result)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     const TARGET: &str = r#""saved":bool=false (with name "layer": a saved path called layer),"name":str|"work"|"layer"="work","layer":id? (with "layer": a shape layer's path, a vector mask, or else type on a path's Type Path),"typePath":bool=false (with "layer": the Type Path even when the type layer has a vector mask)"#;
     let spec = |id: &'static str, label: &'static str, params: String, run: fn(&mut Session, &Value) -> Result<Value>| CommandSpec {
@@ -466,6 +561,16 @@ pub fn specs() -> Vec<CommandSpec> {
             r#""subpaths":[i,…],"op":"combine|subtract|intersect|exclude" (the shape components holding these subpaths take the operation; the first component always combines and keeps its own; the Path Operations menu with components selected),"stepName":"Set Operation"? (History step name; Path Selection sends it; default "Path Operation"; any other value is refused)"#.into(),
             set_operation,
         ),
+        CommandSpec {
+            id: "path.arrangeComponent",
+            label: "Arrange Path Component",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"saved":bool=false (with name "layer": a saved path called layer),"name":str|"work"|"layer"="work" (a saved path, Work Path, shape path or vector mask),"layer":id? (with "layer"),"subpaths":[i] (one subpath in the component),"direction":"front|forward|backward|back"} → {name,path,subpaths:[new component start]}"#,
+            enabled: has_doc,
+            run: arrange_component,
+            journal: true,
+        },
     ]
     .into_iter()
     .chain(component_clipboard::specs())
@@ -1161,3 +1266,7 @@ mod path_component_clipboard_tests;
 #[cfg(test)]
 #[path = "path_edit_symmetry_tests.rs"]
 mod path_edit_symmetry_tests;
+
+#[cfg(test)]
+#[path = "path_arrange_components_tests.rs"]
+mod path_arrange_components_tests;

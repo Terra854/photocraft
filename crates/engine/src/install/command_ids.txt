@@ -292,6 +292,7 @@ path.deleteSegment
 path.mergeShapeComponents
 path.deleteComponents
 path.setOperation
+path.arrangeComponent
 path.copyComponents
 path.pasteComponents
 select.quick
