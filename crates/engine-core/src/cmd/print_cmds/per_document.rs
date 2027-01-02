@@ -188,6 +188,10 @@ fn apply_settings(st: &mut crate::DocState, settings: PrintSettings, printed: bo
     }
 }
 
+pub(super) fn remembered_one_copy_seed(s: &crate::Session) -> Option<serde_json::Value> {
+    if s.active().is_some_and(|st| st.doc.print_settings.is_some()) { Some(seed(s)) } else { super::last_print(s) }
+}
+
 pub(super) fn seed_one_copy(s: &crate::Session) -> serde_json::Value {
-    if s.active().is_some_and(|st| st.doc.print_settings.is_some()) { seed(s) } else { super::last_print(s).unwrap_or_else(|| serde_json::json!({})) }
+    remembered_one_copy_seed(s).unwrap_or_else(|| serde_json::json!({}))
 }

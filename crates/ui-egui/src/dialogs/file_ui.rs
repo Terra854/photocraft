@@ -89,7 +89,7 @@ pub fn invoke(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, params: &V
             Ok(opened(open_print(app)))
         }
         "file.printOneCopy" => {
-            if photocraft_engine::print_cmds::last_print(&app.session).is_none() {
+            if !photocraft_engine::print_cmds::one_copy_has_settings(&app.session) {
                 app.session.active()?;
                 return Some(Ok(opened(open_print(app))));
             }

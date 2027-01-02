@@ -105,6 +105,46 @@ fn inline_pdf_success_saves_units_but_a_failed_print_cannot_change_them() {
     assert_eq!(app.session.prefs().dialogs.get(PRINT_UNIT_PREF), Some(&json!("pt")));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn one_copy_in_a_fresh_profile_repeats_a_reopened_layout_but_opens_print_for_an_unprinted_document() {
+    use photocraft_engine::print_cmds::{Spooler, last_print, printing_disabled};
+    for scale in [None, Some(75.0)] {
+        let mut saved = photocraft_engine::Session::new();
+        saved.execute("file.new", json!({"width":48,"height":32})).unwrap();
+        if let Some(scale) = scale {
+            saved.execute("file.print.remember", json!({"settings":{"scale":scale}})).unwrap();
+        }
+        let bytes = photocraft_format::save_to_bytes(&saved.active().unwrap().doc, &photocraft_format::SaveOptions::default()).unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        *app.session.printer_source_mut() = Some(Arc::new(Vec::new));
+        *app.session.print_spooler_mut() = Some(Spooler {
+            name: "fixture",
+            preferred: true,
+            run: Arc::new(|job| if job.pdf.starts_with(b"%PDF-") { Ok("fixture queue".into()) } else { Err("fixture expected PDF".into()) }),
+        });
+        app.session.add_document(photocraft_format::load_from_bytes(&bytes).unwrap(), None);
+        app.sync_views();
+        assert!(last_print(&app.session).is_none());
+        let ctx = app.ctx().clone();
+        let result = crate::menus::invoke(&mut app, &ctx, "file.printOneCopy", json!({}));
+        if let Some(scale) = scale {
+            assert!(app.framework.dialogs.get::<HostedPrint>().is_none());
+            match result {
+                Ok(reply) => {
+                    assert_eq!(reply["backend"], "fixture");
+                    assert_eq!(reply["scale"], json!(scale));
+                }
+                Err(error) => assert!(printing_disabled() && error.contains("printing is disabled"), "{error}"),
+            }
+        } else {
+            assert!(result.unwrap()["dialog"].is_number());
+            assert!(app.framework.dialogs.get::<HostedPrint>().is_some());
+        }
+    }
+    super::super::custom_paper_tests::assert_no_system_listing();
+}
+
 #[test]
 fn changing_documents_while_print_is_open_cannot_save_into_the_new_document() {
     let (app, first) = app_with_document(json!({"width": 600, "height": 400}), None);

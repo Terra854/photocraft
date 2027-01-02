@@ -1921,6 +1921,12 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     do_print(s, p, "file.print", None)
 }
 
+/// The shell opens Print rather than repeating only when neither the document
+/// nor the application has a remembered One Copy job to seed.
+pub fn one_copy_has_settings(s: &Session) -> bool {
+    per_document::remembered_one_copy_seed(s).is_some()
+}
+
 /// Whether the default One Copy job needs the active tab's title supplied by the shell.
 pub fn one_copy_uses_labels(s: &Session) -> bool {
     per_document::seed_one_copy(s)["labels"].as_bool().unwrap_or(false)
